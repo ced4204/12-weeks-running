@@ -1,0 +1,145 @@
+# Revue automatique des PR par Claude, puis fusion si tout est bon.
+# Copié par ced4204/socle (installer.sh) : modifier le modèle dans socle, pas cette copie.
+#
+# - Ne tourne que dans un dépôt de ced4204, sur une PR ouverte par ced4204 depuis ce même dépôt
+#   (jamais un fork), hors brouillon.
+# - Job « revue » : Claude relit et commente, avec un jeton en lecture ; il ne peut pas fusionner.
+# - Job « fusion » (sans Claude) : attend la fin des autres vérifications (CI), puis fusionne seulement si :
+#   Claude ne voit aucun problème bloquant, toutes les vérifications sont vertes, la PR n'a pas bougé
+#   depuis la revue, et la base n'est PAS main. Une PR vers main reçoit un commentaire et attend Cédric.
+# - Secret requis : CLAUDE_CODE_OAUTH_TOKEN (abonnement Claude, créé avec `claude setup-token`).
+name: Revue Claude
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: revue-claude-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  revue:
+    if: >-
+      github.repository_owner == 'ced4204' &&
+      github.event.pull_request.user.login == 'ced4204' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Claude n'a qu'un jeton en lecture (plus commenter) : il ne peut rien fusionner ni pousser.
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      verdict: ${{ steps.claude.outputs.structured_output }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Revue par Claude
+        id: claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            Dépôt : ${{ github.repository }}. PR n° ${{ github.event.pull_request.number }},
+            de `${{ github.event.pull_request.head.ref }}` vers `${{ github.event.pull_request.base.ref }}`.
+            La branche de la PR est déjà extraite dans le dossier courant.
+
+            Tu es le relecteur de cette PR. Lis le changement (`gh pr view`, `gh pr diff`) et le code
+            qu'il touche. Cherche seulement ce qui doit bloquer une fusion : bug de correction,
+            faille de sécurité, secret ou donnée personnelle commis, perte de données, migration
+            dangereuse, test cassé ou supprimé sans raison, changement qui ne fait pas ce que dit la PR.
+            Le style et les préférences ne bloquent pas.
+
+            Poste UN seul commentaire avec `gh pr comment`, en français, court : verdict
+            (« Rien de bloquant » ou « Bloquant »), puis une ligne par problème (fichier:ligne, problème,
+            correction proposée). Ne modifie aucun fichier, ne pousse rien, ne fusionne rien.
+
+            Rends aussi : ok = true seulement si tu n'as trouvé aucun problème bloquant.
+          claude_args: |
+            --allowedTools "Read,Glob,Grep,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(git log:*),Bash(git diff:*),Bash(git show:*)"
+            --disallowedTools "Edit,Write,NotebookEdit,Bash(git push:*),Bash(gh pr merge:*)"
+            --json-schema '{"type":"object","properties":{"ok":{"type":"boolean"},"bloquants":{"type":"array","items":{"type":"string"}},"resume":{"type":"string"}},"required":["ok","bloquants","resume"]}'
+
+  fusion:
+    needs: revue
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      VERDICT: ${{ needs.revue.outputs.verdict }}
+      WORKFLOW: ${{ github.workflow }}
+    steps:
+      - name: Fusion
+        run: |
+          set -euo pipefail
+          verdict="${VERDICT:-}"; [ -n "$verdict" ] || verdict='{}'
+          ok=$(jq -r '.ok // false' <<<"$verdict")
+          if [ "$ok" != "true" ]; then
+            echo "Claude a trouvé un problème bloquant (ou pas de verdict) : pas de fusion."
+            exit 0
+          fi
+
+          # Attendre les autres vérifications de la PR (CI), sans compter ce workflow-ci.
+          deadline=$(( $(date +%s) + 45*60 ))
+          while :; do
+            # gh sort en erreur tant qu'une vérification attend ou échoue : on lit la sortie quand même.
+            checks=$(gh pr checks "$PR" --json name,bucket,workflow 2>/dev/null) || true
+            # Ce workflow est lui-même une vérification : une réponse vide est une erreur, on attend.
+            if [ -z "$checks" ] || ! jq -e 'type == "array"' >/dev/null <<<"$checks"; then
+              checks='[{"name":"(réponse de gh illisible)","bucket":"pending","workflow":""}]'
+            fi
+            autres=$(jq --arg wf "$WORKFLOW" '[.[] | select(.workflow != $wf)]' <<<"$checks")
+            en_cours=$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$autres")
+            echecs=$(jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' <<<"$autres")
+            if [ -n "$echecs" ]; then
+              gh pr comment "$PR" --body "Revue Claude : rien de bloquant, mais des vérifications échouent ($echecs). Pas de fusion."
+              exit 0
+            fi
+            [ "$en_cours" = "0" ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              gh pr comment "$PR" --body "Revue Claude : rien de bloquant, mais les vérifications n'ont pas fini en 45 min. Pas de fusion."
+              exit 0
+            fi
+            sleep 30
+          done
+
+          # La PR n'a pas bougé depuis la revue, et elle est toujours ouverte.
+          etat=$(gh pr view "$PR" --json state,headRefOid,baseRefName,isDraft)
+          if [ "$(jq -r .headRefOid <<<"$etat")" != "$SHA" ] || [ "$(jq -r .state <<<"$etat")" != "OPEN" ] \
+            || [ "$(jq -r .isDraft <<<"$etat")" = "true" ]; then
+            echo "La PR a changé depuis la revue : une nouvelle revue s'en charge."
+            exit 0
+          fi
+          base=$(jq -r .baseRefName <<<"$etat")
+
+          if [ "$base" = "main" ]; then
+            gh pr comment "$PR" --body "Revue Claude : rien de bloquant et vérifications vertes. PR vers \`main\` (production) : elle attend le oui de Cédric, pas de fusion automatique."
+            exit 0
+          fi
+
+          # Méthode permise par le dépôt : fusion classique, sinon squash, sinon rebase.
+          methode=$(gh api "repos/$GH_REPO" -q 'if .allow_merge_commit then "--merge" elif .allow_squash_merge then "--squash" else "--rebase" end')
+          if gh pr merge "$PR" "$methode" --match-head-commit "$SHA"; then
+            echo "PR $PR fusionnée dans $base."
+          else
+            # Par exemple une règle de branche ou un conflit.
+            gh pr comment "$PR" --body "Revue Claude : rien de bloquant et vérifications vertes, mais la fusion automatique a été refusée par GitHub (règle de la branche ou conflit). À fusionner à la main."
+          fi
